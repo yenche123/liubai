@@ -248,6 +248,10 @@
     "tip_2": "Using WeChat"
   },
   "tip": {
+    "recovering_data": "Restoring your data…",
+    "recovery_failed": "Unable to restore your data. Check your connection and try again.",
+    "recovery_logout": "Log out",
+    "retry": "Retry",
     "tip": "TIP",
     "file_exceed_title": "The maxmium size is {num} MB",
     "file_exceed_content": "If you need more size, we recommand that you use a dedicated cloud service",

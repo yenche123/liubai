@@ -7,14 +7,16 @@ import type {
   WorkspaceLocalTable, 
   MemberLocalTable,
 } from "~/types/types-table";
+import Dexie from "dexie";
 import { db } from "~/utils/db";
 import time from "~/utils/basic/time"
 import { CloudFiler } from "~/utils/cloud/CloudFiler";
 import type { Res_UserLoginNormal } from "~/requests/req-types";
 
-export async function handleUser(
+async function handleUser(
   userId: string,
   d: Res_UserLoginNormal,
+  onlyMissing: boolean,
 ) {
 
   // 1. get user
@@ -22,9 +24,11 @@ export async function handleUser(
 
   // 2. create user if not exist
   if(!res1 || !res1._id) {
-    const res2 = await createUser(userId, d)
-    return res2
+    await createUser(userId, d)
+    return
   }
+
+  if(onlyMissing) return
 
   // 3. update user
   const u: Partial<UserLocalTable> = {
@@ -34,14 +38,13 @@ export async function handleUser(
     github_id: d.github_id,
     open_id: d.open_id,
   }
-  const res3 = await db.users.update(userId, u)
-
-  return true
+  await db.users.update(userId, u)
 }
 
-export async function handleSpaceAndMembers(
+async function handleSpaceAndMembers(
   userId: string,
   spaceMemberList: LiuSpaceAndMember[],
+  downloads: AvatarDownload[],
 ) {
   for(let i=0; i<spaceMemberList.length; i++) {
     const v = spaceMemberList[i]
@@ -51,27 +54,20 @@ export async function handleSpaceAndMembers(
 
     // 1.2 若查无 workspace 就去创建；若存在，无需修改，修改流程交给 enter
     if(!res1 || !res1._id) {
-      const res1_2 = await createSpace(v)
-      if(!res1_2) {
-        return false
-      }
+      await createSpace(v, downloads)
     }
 
     // 2. 查找 member
     const res2 = await db.members.get(v.memberId)
     if(!res2 || !res2._id) {
-      const res2_2 = await createMember(userId, v)
-      if(!res2_2) {
-        return false
-      }
+      await createMember(userId, v, downloads)
     }
   }
-  
-  return true
 }
 
 async function createSpace(
   v: LiuSpaceAndMember,
+  downloads: AvatarDownload[],
 ) {
   const { image: avatar, useCloud } = CloudFiler.imageFromCloudToStore(v.space_avatar)
   const t = time.getTime()
@@ -88,26 +84,18 @@ async function createSpace(
     stateConfig: v.space_stateConfig,
     config: v.space_config,
   }
-  try {
-    await db.workspaces.put(data)
-  }
-  catch(err) {
-    console.warn("在本地置入 workspace 失败.......")
-    console.log(err)
-    console.log(" ")
-    return false
-  }
+  await db.workspaces.add(data)
 
   if(useCloud) {
-    CloudFiler.notify("workspaces", data._id)
+    downloads.push({ table: "workspaces", id: data._id })
   }
 
-  return true
 }
 
 async function createMember(
   userId: string,
   v: LiuSpaceAndMember,
+  downloads: AvatarDownload[],
 ) {
   const { image: avatar, useCloud } = CloudFiler.imageFromCloudToStore(v.member_avatar)
   const b1 = time.getBasicStampWhileAdding()
@@ -124,21 +112,12 @@ async function createMember(
     config: v.member_config,
     notification: v.member_notification,
   }
-  try {
-    const res = await db.members.add(data)
-  }
-  catch(err) {
-    console.warn("在本地置入 member 失败.......")
-    console.log(err)
-    console.log(" ")
-    return false
-  }
-  
+  await db.members.add(data)
+
   // notify CloudFiler to download images
   if(useCloud) {
-    CloudFiler.notify("members", data._id)
+    downloads.push({ table: "members", id: data._id })
   }
-  return true
 }
 
 
@@ -158,15 +137,48 @@ async function createUser(
     open_id: d.open_id,
   }
 
+  await db.users.add(data)
+
+}
+
+interface AvatarDownload {
+  table: "workspaces" | "members"
+  id: string
+}
+
+/** Shared by login and cache recovery. Existing local edits remain authoritative. */
+export async function hydrateCloudUser(
+  userId: string,
+  d: Res_UserLoginNormal,
+  opt: { onlyMissing?: boolean; signal?: AbortSignal } = {},
+) {
+  const downloads: AvatarDownload[] = []
+  let abort: (() => void) | undefined
   try {
-    const res = await db.users.put(data)
-  }
-  catch(err) {
-    console.warn("在本地置入 user 失败.......")
-    console.log(err)
-    console.log(" ")
+    await db.transaction("rw", db.users, db.workspaces, db.members, async () => {
+      const transaction = Dexie.currentTransaction
+      if(!transaction) throw new Error("Missing cache recovery transaction")
+      abort = () => {
+        try {
+          transaction.abort()
+        } catch(err) {
+          // IndexedDB may have started committing before Dexie receives oncomplete.
+          if(!(err instanceof DOMException && err.name === "InvalidStateError")) throw err
+        }
+      }
+      if(opt.signal?.aborted) throw new Error("Cache recovery cancelled")
+      opt.signal?.addEventListener("abort", abort, { once: true })
+      await handleUser(userId, d, opt.onlyMissing ?? false)
+      await handleSpaceAndMembers(userId, d.spaceMemberList ?? [], downloads)
+    })
+  } catch(err) {
+    console.warn("Failed to initialize local account data", err)
     return false
+  } finally {
+    if(abort) opt.signal?.removeEventListener("abort", abort)
   }
-  
+
+  // Schedule avatar downloads only after all records have committed.
+  for(const { table, id } of downloads) CloudFiler.notify(table, id)
   return true
 }

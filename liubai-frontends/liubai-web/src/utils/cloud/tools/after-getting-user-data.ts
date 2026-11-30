@@ -23,6 +23,7 @@ import type { SimpleObject } from "~/utils/basic/type-tool";
 
 interface AgudOpt {
   isRefresh?: boolean   // `false` is default
+  onWorkspaceUnavailable?: () => void
 }
 
 export async function afterGettingUserData(
@@ -32,7 +33,7 @@ export async function afterGettingUserData(
 ) {
 
   const { local_id: userId, open_id } = localCache.getPreference()
-  if(!userId) return false
+  if(!userId || !d.spaceMemberList) return false
 
   // 1. update theme & language
   const systemStore = useSystemStore()
@@ -44,8 +45,8 @@ export async function afterGettingUserData(
   if(!res2) return false
 
   // 3. update name and avatar with space and member
-  const res3 = await compareSpaceAndMember(d.spaceMemberList, rr)
-  if(!res3) return false
+  const res3 = await compareSpaceAndMember(d.spaceMemberList, rr, opt?.onWorkspaceUnavailable)
+  if(res3 !== true) return res3
 
   // 4. if old open_id is empty, set it
   if(!open_id && d.open_id) {
@@ -96,23 +97,27 @@ async function handleUser(
 export async function compareSpaceAndMember(
   spaceMemberList: LiuSpaceAndMember[],
   rr: RouteAndLiuRouter,
+  onWorkspaceUnavailable?: () => void,
 ) {
   const gStore = useGlobalStateStore()
   const wStore = useWorkspaceStore()
   const currentSpaceId = wStore.spaceId
   if(!currentSpaceId) return true
 
-  // 1. check if the current space exists
-  const currentSpace = spaceMemberList.find(v => v.spaceId === currentSpaceId)
-  if(!currentSpace) {
-    await cui.showModal({ 
+  const showUnavailableWorkspace = async (contentKey: "tip.workspace_1" | "tip.workspace_2" | "tip.workspace_3") => {
+    onWorkspaceUnavailable?.()
+    await cui.showModal({
       title_key: "tip.tip",
-      content_key: "tip.workspace_1",
+      content_key: contentKey,
       showCancel: false,
     })
     rr.router.goHome()
-    return false
+    return "redirected" as const
   }
+
+  // 1. check if the current space exists
+  const currentSpace = spaceMemberList.find(v => v.spaceId === currentSpaceId)
+  if(!currentSpace) return showUnavailableWorkspace("tip.workspace_1")
 
   // 2. check if the current space is available
   if(currentSpace.space_oState !== "OK") {
@@ -121,13 +126,7 @@ export async function compareSpaceAndMember(
       updatedStamp: time.getTime(),
     }
     db.workspaces.update(currentSpaceId, uSpace)
-    await cui.showModal({ 
-      title_key: "tip.tip",
-      content_key: "tip.workspace_3",
-      showCancel: false,
-    })
-    rr.router.goHome()
-    return false
+    return showUnavailableWorkspace("tip.workspace_3")
   }
 
   // 3. check if I am in the current space
@@ -139,13 +138,7 @@ export async function compareSpaceAndMember(
       }
       db.members.update(wStore.memberId, uMember)
     }
-    await cui.showModal({ 
-      title_key: "tip.tip",
-      content_key: "tip.workspace_2",
-      showCancel: false,
-    })
-    rr.router.goHome()
-    return false
+    return showUnavailableWorkspace("tip.workspace_2")
   }
 
   // 4. find workspaces from db and check

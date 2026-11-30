@@ -102,6 +102,7 @@
     "@types/google.accounts": "^0.0.18",
     "@types/node": "^24.13.1",
     "@vitejs/plugin-vue": "^6.0.7",
+    "fake-indexeddb": "^6.2.8",
     "knip": "^6.16.1",
     "rollup-plugin-visualizer": "^7.0.1",
     "sass": "^1.100.0",

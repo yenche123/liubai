@@ -3,7 +3,7 @@ import type { RouteAndLiuRouter } from "~/routes/liu-router";
 import { useLoginStore } from "../login-page/tools/useLoginStore";
 import localCache from "~/utils/system/local-cache";
 import { redirectToLoginPage } from "./common-tools";
-import { handleUser, handleSpaceAndMembers } from "./cloud-into-db";
+import { hydrateCloudUser } from "~/utils/cloud/tools/cloud-into-db";
 import type { LocalPreference } from "~/utils/system/tools/types";
 import { CloudEventBus } from "~/utils/cloud/CloudEventBus";
 import { useSystemStore } from "~/hooks/stores/useSystemStore";
@@ -79,13 +79,9 @@ async function toLogin(
   // 2.4 timer starts
   const t1 = performance.now()
 
-  // 3. 创建 user
-  const res2 = await handleUser(userId, d)
-  if (!res2) return false
-
-  // 4. 创建 member 和 workspace
-  const res3 = await handleSpaceAndMembers(userId, spaceMemberList)
-  if (!res3) return false
+  // 3. Initialize user, workspaces and members in one transaction.
+  const initialized = await hydrateCloudUser(userId, d)
+  if (!initialized) return false
 
   // 5. 存入 localStorage
   const obj1: LocalPreference = {

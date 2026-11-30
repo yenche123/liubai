@@ -32,10 +32,18 @@ import { useWorkspaceStore } from "~/hooks/stores/useWorkspaceStore";
 import liuConsole from "../debug/liu-console";
 import { useNetworkStore } from "~/hooks/stores/useNetworkStore";
 import { storeToRefs } from "pinia";
+import { useGlobalStateStore } from "~/hooks/stores/useGlobalStateStore";
+import { hydrateCloudUser } from "./tools/cloud-into-db";
+import { getLocalFoundation } from "./tools/local-foundation";
+import { refreshSpace } from "../system/tools/init-space";
+import { withTimeout } from "./tools/with-timeout";
+import { resumePreDownloadAfterUserEnter, resetPreDownloadProgress } from "./pre-download";
+import type { LocalPreference } from "../system/tools/types";
 
 const SEC_25 = 25 * time.SECOND
 const MIN_5 = 5 * time.MINUTE
 const MIN_25 = 25 * time.MINUTE
+type SyncTrigger = "background" | "startup" | "retry"
 
 // 事件总线，对云同步任务进行调度
 class CloudEventBus {
@@ -50,6 +58,7 @@ class CloudEventBus {
 
   // 是否正在 main 流程中
   private static isMaining = false
+  private static pendingStartup: Exclude<SyncTrigger, "background"> | undefined
 
   // 上一次完成 main() 流程的时间戳
   private static lastFinishMainStamp = 0
@@ -84,19 +93,20 @@ class CloudEventBus {
 
       // 当前分页被隐藏，并且非刚启动时（刚启动时，oldV2 为 undefined）
       if(newV2 === "hidden" && oldV2) return
-      if(!newV1) return
 
-      if(!_this.isTimeCalibrated) {
+      const networkRecovered = newV1 > 0 && oldV1 === 0
+      const becameVisible = newV2 === "visible" && oldV2 === "hidden"
+      if((networkRecovered || becameVisible) && this.needsStartupSync()) {
+        void this.main("startup")
+        return
+      }
+
+      if(!_this.isTimeCalibrated || (newV1 && !oldV1)) {
         preMain()
         return
       }
 
-      if(newV1 && !oldV1) {
-        preMain()
-        return
-      }
-
-      if(newV2 === "visible" && oldV2 === "hidden") {
+      if(becameVisible) {
         preMain()
         return
       }
@@ -119,6 +129,17 @@ class CloudEventBus {
 
     }, { immediate: true })
 
+    watch([
+      () => this.rr.route.name,
+      () => this.getRequestedSpace(),
+      () => this.isInApp(),
+    ], ([name, spaceId, inApp], [oldName, oldSpaceId]) => {
+      // The initial navigation is handled by router.isReady() in main().
+      if(name && oldName && inApp && (this.needsStartupSync() || spaceId !== oldSpaceId)) {
+        void this.main("startup")
+      }
+    })
+
     setInterval(() => {
       preMain()
     }, MIN_5)
@@ -126,49 +147,132 @@ class CloudEventBus {
   }
 
 
-  private static async main() {
+  static async retryStartup() {
+    await this.main("retry")
+  }
 
-    // 0. 避免频繁请求的阻断
-    // 0.1 判断是否 25s 内已经请求过了
-    const lms = this.lastFinishMainStamp
-    if(time.isWithinMillis(lms, SEC_25)) return
-
-    // 0.2 判断是否正在执行 main()
-    if(this.isMaining) return
-    this.isMaining = true
-
-    // 1. 时间对齐
-    if(!this.isTimeCalibrated) {
-      const res1 = await this.timeCalibrate()
-      if(!res1) {
-        this.isMaining = false
-        return
+  private static async main(trigger: SyncTrigger = "background") {
+    if(this.isMaining) {
+      if(trigger === "retry" || (trigger === "startup" && !this.pendingStartup)) {
+        this.pendingStartup = trigger
       }
-    }
-    
-    // 2. 判断是否用户已登录，若未登录则不继续
-    const hasLogged = localCache.hasLoginWithBackend()
-    if(!hasLogged) {
-      this.isMaining = false
       return
     }
+    if(trigger === "background" && time.isWithinMillis(this.lastFinishMainStamp, SEC_25)) return
+    this.isMaining = true
+    const state = useGlobalStateStore()
+    const workspace = useWorkspaceStore()
+    let workspaceReady: boolean | undefined
+    let requestedSpace: string | undefined
+    let session: LocalPreference | undefined
 
-    // 3. 等待 workspace 就位
-    const res3 = await waitEnterIntoApp()
+    try {
+      await withTimeout(() => this.rr.router.isReady())
+      if(!this.isInApp() || !localCache.hasLoginWithBackend()) {
+        state.startupRecovery = "idle"
+        // Login requests also depend on the calibrated clock.
+        if(!this.isTimeCalibrated && useNetworkStore().level > 0) await this.timeCalibrate()
+        return
+      }
+      session = localCache.getPreference()
+      const userId = session.local_id
+      if(!userId) return
+      requestedSpace = this.getRequestedSpace()
+      const foundation = await withTimeout(() => getLocalFoundation(userId, requestedSpace))
+      if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return
 
-    // 4. 用户进入时间
-    const hasEntered = await this.userEnter()
-    if(hasEntered) {
+      workspaceReady = foundation.workspaceReady
+      const recovering = !workspaceReady
+      const retryingRecovery = state.startupRecovery !== "idle"
+      const needsStartupSync = this.needsStartupSync()
+      state.startupRecovery = recovering ? "restoring" : "idle"
+
+      if(workspaceReady) {
+        const needsRefresh = requestedSpace ? workspace.spaceId !== requestedSpace
+          : !workspace.spaceId || (workspace.isCollaborative && this.rr.route.meta.checkWorkspace !== false)
+        if(needsRefresh) {
+          await withTimeout(signal => refreshSpace(workspace, this.rr.route, signal))
+          if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return
+        }
+        // Cached workspace changes need local initialization even during the cloud cooldown.
+        if(trigger !== "retry" && !needsStartupSync && time.isWithinMillis(this.lastFinishMainStamp, SEC_25)) return
+      }
+
+      const online = useNetworkStore().level > 0
+      const calibrated = online && (this.isTimeCalibrated || await this.timeCalibrate())
+      if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return
+      if(!calibrated) {
+        if(recovering) state.startupRecovery = "failed"
+        return
+      }
+
+      // A missing cache cannot initialize the workspace until user-enter restores it.
+      if(workspaceReady && !await waitEnterIntoApp(this.rr)) return
+      if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return
+      const entered = await this.userEnter(session, userId, requestedSpace, foundation, retryingRecovery)
+      if(!this.isSameSession(session)) return
+      if(entered === "redirected") {
+        state.startupRecovery = "idle"
+        this.lastUserEnterStamp = 0
+        this.lastFinishMainStamp = 0
+        return
+      }
+      if(!this.isCurrentWorkspace(requestedSpace)) return
+      if(!entered) {
+        if(recovering && state.startupRecovery === "restoring") {
+          state.startupRecovery = "failed"
+        }
+        return
+      }
+      state.startupRecovery = "idle"
+      resumePreDownloadAfterUserEnter()
       this.syncNum.value += 1
+      this.lastFinishMainStamp = time.getTime()
+    } catch(err) {
+      console.warn("Cloud startup failed", err)
+      if(!workspaceReady && this.isInApp() && localCache.hasLoginWithBackend()
+        && (!session || (this.isSameSession(session) && this.isCurrentWorkspace(requestedSpace)))) {
+        state.startupRecovery = "failed"
+      }
+    } finally {
+      if(session && state.startupRecovery === "restoring"
+        && (!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace))) {
+        state.startupRecovery = "idle"
+      }
+      this.isMaining = false
+      const pending = this.pendingStartup
+      this.pendingStartup = undefined
+      if(pending) void this.main(pending)
     }
-    this.lastFinishMainStamp = time.getTime()
-    this.isMaining = false
   }
-  
+
+  private static needsStartupSync() {
+    return this.syncNum.value === 0 || useGlobalStateStore().startupRecovery !== "idle"
+  }
+
+  private static isInApp() {
+    return this.rr.route.meta.inApp !== false
+  }
+
+  private static getRequestedSpace() {
+    const spaceId = this.rr.route.params.workspaceId
+    return typeof spaceId === "string" ? spaceId : undefined
+  }
+
+  private static isCurrentWorkspace(spaceId: string | undefined) {
+    return this.isInApp() && this.getRequestedSpace() === spaceId
+  }
+
+  private static isSameSession(session: LocalPreference) {
+    const current = localCache.getPreference()
+    return current.local_id === session.local_id && current.token === session.token
+      && current.serial === session.serial && current.client_key === session.client_key
+  }
+
   // 去对齐时间
   private static async timeCalibrate() {
     const t1 = time.getLocalTime()
-    const res = await fetchHelloWorld()
+    const res = await withTimeout(signal => fetchHelloWorld({ signal }))
     const t2 = time.getLocalTime()
     
     // console.log("fetchHelloWorld.......")
@@ -191,44 +295,71 @@ class CloudEventBus {
   }
 
   // 去执行用户进入应用的流程
-  private static async userEnter() {
+  private static async userEnter(
+    session: LocalPreference,
+    userId: string,
+    requestedSpace: string | undefined,
+    foundation: Awaited<ReturnType<typeof getLocalFoundation>>,
+    retryingRecovery: boolean,
+  ) {
+    if(foundation.workspaceReady && !retryingRecovery && time.isWithinMillis(this.lastUserEnterStamp, MIN_25)) {
+      return true
+    }
 
-    // 25 分钟内已经进入过了直接返回 true，视为已同后端交互过
-    const lues = this.lastUserEnterStamp
-    if(time.isWithinMillis(lues, MIN_25)) return true
-
-    const res = await fetchUserEnter()
+    const res = await withTimeout(signal => fetchUserEnter({ signal }))
+    if(!this.isSameSession(session)) return false
     const { code, data: d } = res
-    if(code === "0000" && d) {
-      this.lastUserEnterStamp = time.getTime()
+    if(code === "0000" && d?.spaceMemberList) {
       if(d.new_serial && d.new_token) {
         localCache.setPreference("serial", d.new_serial)
         localCache.setPreference("token", d.new_token)
-        const wStore = useWorkspaceStore()
-        wStore.updateSerialAndToken(d.new_serial, d.new_token)
+        useWorkspaceStore().updateSerialAndToken(d.new_serial, d.new_token)
+        // Keep subsequent guards valid after the server rotates credentials.
+        session.serial = d.new_serial
+        session.token = d.new_token
       }
-      const res2 = await afterGettingUserData(d, this.rr, {
-        isRefresh: true 
+      if(!foundation.workspaceReady) {
+        const personal = d.spaceMemberList.find(v => v.spaceType === "ME" && v.space_owner === userId)
+        if(!foundation.personalReady && !personal) return false
+        const restored = await withTimeout(signal => hydrateCloudUser(userId, d, {
+          onlyMissing: true, signal,
+        }))
+        if(!restored || !this.isSameSession(session)) return false
+        if(!foundation.personalReady && personal) {
+          const { personalReady } = await withTimeout(() => getLocalFoundation(userId))
+          if(!personalReady || !this.isSameSession(session)) return false
+          resetPreDownloadProgress(personal.spaceId)
+        }
+        if(!this.isCurrentWorkspace(requestedSpace)) return false
+        await withTimeout(signal => refreshSpace(useWorkspaceStore(), this.rr.route, signal))
+        if(!await waitEnterIntoApp(this.rr)) return false
+      }
+      if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return false
+      const updated = await afterGettingUserData(d, this.rr, {
+        isRefresh: true,
+        onWorkspaceUnavailable: () => {
+          if(this.isSameSession(session) && this.isCurrentWorkspace(requestedSpace)) {
+            useGlobalStateStore().startupRecovery = "idle"
+          }
+        },
       })
-
-      if(res2) {
+      if(updated === true && this.isSameSession(session) && this.isCurrentWorkspace(requestedSpace)) {
+        this.lastUserEnterStamp = time.getTime()
         liuConsole.sendMessage("User entered successfully")
       }
-
-      return res2
+      return updated
     }
 
-    // 检查是否要退出登录
     if(code === "E4003") {
-      // 去退出登录
+      this.syncNum.value = 0
+      this.lastUserEnterStamp = 0
+      useGlobalStateStore().startupRecovery = "idle"
       logout(this.rr)
       liuConsole.sendMessage("User's token has expired")
-      return false
     }
-
-    return true
+    return false
   }
-  
+
   /**
    * 等待若干秒确认状态已经 ok (由 syncNum 来确认状态)
    * @param ms 超时阈值，单位毫秒
@@ -271,7 +402,7 @@ class CloudEventBus {
     const { code, data: d } = res
     if(code === "0000" && d) {
       const res2 = await afterGettingUserData(d, this.rr)
-      if(res2) return d
+      if(res2 === true) return d
     }
 
     // check if need to logout
@@ -301,11 +432,17 @@ class CloudEventBus {
 
   /** call it after just logging in */
   static justLogged() {
+    useGlobalStateStore().startupRecovery = "idle"
+    const now = time.getTime()
+    this.lastUserEnterStamp = now
+    this.lastFinishMainStamp = now
     this.syncNum.value += 1
-    this.lastFinishMainStamp = time.getTime()
   }
 
   static toLogout() {
+    useGlobalStateStore().startupRecovery = "idle"
+    this.lastUserEnterStamp = 0
+    this.lastFinishMainStamp = 0
     this.syncNum.value = 0
     logout(this.rr)
   }

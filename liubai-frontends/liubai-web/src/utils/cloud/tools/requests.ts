@@ -4,17 +4,18 @@ import type {
   UserSettingsAPI,
   Res_HelloWorld,
 } from "~/requests/req-types"
+import type { LiuRqOpt } from "~/requests/tools/types"
 
-export async function fetchHelloWorld() {
+export async function fetchHelloWorld(opt?: LiuRqOpt) {
   const url = APIs.TIME
-  const res = await liuReq.request<Res_HelloWorld>(url)
+  const res = await liuReq.request<Res_HelloWorld>(url, undefined, opt)
   return res
 }
 
-export async function fetchUserEnter() {
+export async function fetchUserEnter(opt?: LiuRqOpt) {
   const url = APIs.USER_ENTER
   const param = { operateType: "enter" }
-  const res = await liuReq.request<UserSettingsAPI.Res_Enter>(url, param)
+  const res = await liuReq.request<UserSettingsAPI.Res_Enter>(url, param, opt)
   return res
 }
 
