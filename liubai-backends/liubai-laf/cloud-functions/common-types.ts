@@ -1101,6 +1101,7 @@ export interface GetChaRes {
   isSafari: boolean
   isChrome: boolean
   isEdge: boolean
+  isLadybird: boolean
   browserVersion?: string
   isHarmonyOS: boolean
   isHuaweiBrowser: boolean

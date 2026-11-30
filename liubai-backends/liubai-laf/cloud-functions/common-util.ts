@@ -142,6 +142,7 @@ const DAY_28 = DAY * 28
 const DAY_7 = DAY * 7
 
 export const reg_exp = {
+  ladybird_version: /ladybird\/([\d.]+)/,
   chrome_version: /chrome\/([\d\.]+)/,
   edge_version: /edg\/([\d\.]+)/,
   firefox_version: /firefox\/([\d\.]+)/,
@@ -1216,6 +1217,7 @@ export function getCharacteristic(
     isSafari: false,
     isChrome: false,
     isEdge: false,
+    isLadybird: false,
     isHarmonyOS: false,
     isHuaweiBrowser: false,
     isAndroid: false,
@@ -1320,7 +1322,13 @@ export function getCharacteristic(
 
   // 判别浏览器
   const edg_version_m = ua.match(reg_exp.edge_version)
-  if (edg_version_m) {
+  // Ladybird's UA also contains Chrome and Safari compatibility tokens.
+  if (ua.includes("ladybird/")) {
+    cha.isLadybird = true
+    const ladybird_version_m = ua.match(reg_exp.ladybird_version)
+    cha.browserVersion = ladybird_version_m ? ladybird_version_m[1] : undefined
+  }
+  else if (edg_version_m) {
     // edge browser
     cha.isEdge = true
     cha.isChrome = true
@@ -1411,6 +1419,9 @@ export function normalizeUserAgent(
   }
   else if (cha.isHuaweiBrowser) {
     device += "HuaweiBrowser, "
+  }
+  else if (cha.isLadybird) {
+    device += "Ladybird, "
   }
   else if (cha.isFirefox) {
     device += "Firefox, "
