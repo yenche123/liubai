@@ -4306,6 +4306,14 @@ export namespace Ns_Stepfun {
 }
 
 export namespace Ns_MiniMax {
+  export interface ImagesGenerationsRes {
+    data?: {
+      url?: string
+      revised_prompt?: string
+      error?: { code: string, message: string }
+    }[]
+  }
+
   export interface TtsRes {
     data: {
       audio: string
