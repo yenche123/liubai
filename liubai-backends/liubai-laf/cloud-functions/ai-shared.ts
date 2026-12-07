@@ -69,6 +69,7 @@ import {
   HOUR,
   DAY,
 } from "@/common-time"
+import axios from "axios"
 import OpenAI from "openai"
 import * as vbot from "valibot"
 import { addDays, set as date_fn_set } from "date-fns"
@@ -2614,6 +2615,9 @@ export class Palette {
     sizeType: AiImageSizeType,
   ) {
     const _env = process.env
+    if (_env.LIU_MINIMAX_IMAGE_REGION) {
+      return this.runByMiniMax(prompt, sizeType, _env.LIU_MINIMAX_IMAGE_REGION)
+    }
     const sfUrl = _env.LIU_SILICONFLOW_BASE_URL
     const sfApiKey = _env.LIU_SILICONFLOW_API_KEY
     const sfModel = _env.LIU_SILICONFLOW_IMAGE_GENERATION_MODEL
@@ -2627,6 +2631,57 @@ export class Palette {
       }
       const res1 = await this.runBySiliconflow(prompt, sizeType, opt1)
       return res1
+    }
+  }
+
+  private static async runByMiniMax(
+    prompt: string,
+    sizeType: AiImageSizeType,
+    region: string,
+  ): Promise<LiuAi.PaletteResult | undefined> {
+    const apiKey = process.env.LIU_MINIMAX_API_KEY
+    const model = process.env.LIU_MINIMAX_IMAGE_GENERATION_MODEL || "MiniMax-H3-Image"
+    if (!apiKey || (region !== "global" && region !== "cn")) {
+      console.warn("MiniMax image generation requires a regional API key and a global or cn region")
+      return
+    }
+    if (model !== "MiniMax-H3-Image" && model !== "MiniMax-H3-Image-Highspeed") {
+      console.warn("Unsupported MiniMax image generation model")
+      return
+    }
+
+    const baseUrl = region === "cn" ? "https://api.minimax.cn" : "https://api.minimax.io"
+    const started = getNowStamp()
+    try {
+      // Generations can take ten minutes. Replaying a POST can charge twice.
+      const { data } = await axios.post<Ns_MiniMax.ImagesGenerationsRes>(
+        baseUrl + "/v1/images/generations",
+        {
+          model, prompt,
+          size: sizeType === "square" ? "1024x1024" : "896x1344",
+          response_format: "url",
+        },
+        {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          timeout: 600_000,
+          maxRedirects: 0,
+        },
+      )
+      const image = data.data?.find(item => !item.error && typeof item.url === "string" && item.url)
+      if (!image?.url) {
+        console.warn("MiniMax image generation returned no image", data.data?.[0]?.error?.code)
+        return
+      }
+      return {
+        url: image.url,
+        prompt: image.revised_prompt || prompt,
+        model,
+        duration: valTool.numToFix((getNowStamp() - started) / 1000, 2),
+        originalResult: data,
+      }
+    }
+    catch (err) {
+      console.warn("MiniMax image generation failed", axios.isAxiosError(err) ? err.response?.status : undefined)
     }
   }
 
