@@ -1,7 +1,7 @@
 // 当用户进入 "应用内" 时触发
 import { toRef, watch, type WatchStopHandle } from "vue"
-import { useRouteAndLiuRouter } from "~/routes/liu-router"
-import type { SimpleFunc, BoolFunc } from "~/utils/basic/type-tool"
+import { useRouteAndLiuRouter, type RouteAndLiuRouter } from "~/routes/liu-router"
+import type { SimpleFunc } from "~/utils/basic/type-tool"
 import { useWorkspaceStore } from "~/hooks/stores/useWorkspaceStore"
 
 // 0: 尚未开始监听
@@ -50,11 +50,24 @@ export function useEnterIntoApp(
 }
 
 // 同 useEnterIntoApp 只是改成 promise 的形式
-export function waitEnterIntoApp() {
-  const _wait = (a: BoolFunc) => {
-    useEnterIntoApp(() => {
-      a(true)
-    })
-  }
-  return new Promise(_wait)
+export function waitEnterIntoApp(rr: RouteAndLiuRouter, ms = 15000) {
+  const store = useWorkspaceStore()
+  return new Promise<boolean>(resolve => {
+    let stop: WatchStopHandle | undefined
+    let settled = false
+    const finish = (ready: boolean) => {
+      if(settled) return
+      settled = true
+      clearTimeout(timer)
+      stop?.()
+      resolve(ready)
+    }
+    const timer = setTimeout(() => finish(false), ms)
+    // Each wait owns its watcher; a timed-out startup leaves no pending callbacks.
+    stop = watch(() => [rr.route.name, rr.route.meta.inApp, store.spaceId], () => {
+      if(rr.route.meta.inApp === false) finish(false)
+      else if(rr.route.name && store.spaceId) finish(true)
+    }, { immediate: true })
+    if(settled) stop()
+  })
 }

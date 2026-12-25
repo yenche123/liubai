@@ -56,6 +56,8 @@ function _debounce() {
 async function whenRouteChange(
   store: WorkspaceStore,
   newV: RouteLocationNormalizedLoaded,
+  force = false,
+  signal?: AbortSignal,
 ) {
   const { inApp, checkWorkspace } = newV.meta
   if(inApp === false) return
@@ -64,7 +66,7 @@ async function whenRouteChange(
   const spaceId = newV.params.workspaceId
   if(spaceId) {
     if(typeCheck.isString(spaceId)) {
-      handleCollaborativeSpace(store, spaceId)
+      await handleCollaborativeSpace(store, spaceId, force, signal)
     }
     return
   }
@@ -72,20 +74,20 @@ async function whenRouteChange(
   // 只剩 个人工作区的可能了
   // 先检查是否已经在个人工作区里，若是则 return
   // 因为代表已经初始化了
-  if(!store.isCollaborative && store.spaceId) return
+  if(!force && !store.isCollaborative && store.spaceId) return
 
   // console.log("whenRouteChange 3333333")
 
   // 再检查是否为 "不必检查 workspace 的页面"
   // 并且 store 中已有 spaceId，那么就忽略
   // 因为 动态详情页、编辑动态页 可能是其他工作区的
-  if(checkWorkspace === false && store.spaceId) return
+  if(!force && checkWorkspace === false && store.spaceId) return
 
   // 从 IndexedDB 里查找 个人工作区的 spaceId
   const localP = localCache.getPreference()
   const userId = localP.local_id
   if(!userId) return
-  if(!_debounce()) return
+  if(!force && !_debounce()) return
 
 
   // 1. get workspace from db
@@ -95,7 +97,7 @@ async function whenRouteChange(
   
   
   if(!mySpace) return
-  if(store.spaceId === mySpace._id) return
+  if(!force && store.spaceId === mySpace._id) return
 
   // 去查找我在该 workspace 的 member_id
   // 可能不存在，没有关系，就置入空字符串 "" 即可
@@ -120,10 +122,12 @@ async function whenRouteChange(
 
   // 检查 mySpaceIds 是否存在，不存在就去查找并赋值
   // 因为 equipThreads 时，判断 标签tag 时会用到
-  if(store.mySpaceIds.length < 1) {
+  if(force || store.mySpaceIds.length < 1) {
     const mySpaceIds = await getMySpaceIds(userId)
+    if(signal?.aborted || localCache.getPreference().local_id !== userId) return
     store.setMySpaceIds(mySpaceIds)
   }
+  if(signal?.aborted || localCache.getPreference().local_id !== userId) return
   store.setDataAboutMe(opt)
   liuConsole.setUserTagsCtx()
 
@@ -137,8 +141,10 @@ async function whenRouteChange(
 async function handleCollaborativeSpace(
   store: WorkspaceStore,
   newSpaceId: string,
+  force = false,
+  signal?: AbortSignal,
 ) {
-  if(store.spaceId === newSpaceId) return
+  if(!force && store.spaceId === newSpaceId) return
   const localP = localCache.getPreference()
   const userId = localP.local_id
   if(!userId) return
@@ -156,10 +162,12 @@ async function handleCollaborativeSpace(
   const workspace = await db.workspaces.get({ _id: newSpaceId })
   if(!workspace) {
     // TODO【待完善】去远端查找
+    if(signal?.aborted || localCache.getPreference().local_id !== userId) return
     store.setDataAboutMe(opt)
     return
   }
   opt.isCollaborative = workspace.infoType === "TEAM"
+  opt.currentSpace = workspace
 
   // 2. 本地查找 member
   const g = { spaceId: newSpaceId, user: userId }
@@ -172,11 +180,22 @@ async function handleCollaborativeSpace(
   opt.userSubscription = myUser?.subscription
 
   // 4. 检查 mySpaceIds 是否存在
-  if(store.mySpaceIds.length < 1) {
+  if(force || store.mySpaceIds.length < 1) {
     const mySpaceIds = await getMySpaceIds(userId)
+    if(signal?.aborted || localCache.getPreference().local_id !== userId) return
     store.setMySpaceIds(mySpaceIds)
   }
 
+  if(signal?.aborted || localCache.getPreference().local_id !== userId) return
   store.setDataAboutMe(opt)
   liuConsole.setUserTagsCtx()
+}
+
+/** Re-read restored records without needing a route change or startup debounce. */
+export async function refreshSpace(
+  store: WorkspaceStore,
+  route: RouteLocationNormalizedLoaded,
+  signal?: AbortSignal,
+) {
+  await whenRouteChange(store, route, true, signal)
 }

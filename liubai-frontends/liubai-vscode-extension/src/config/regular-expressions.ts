@@ -30,6 +30,8 @@ export default {
 
   chrome_version: /chrome\/([\d\.]+)/,
 
+  ladybird_version: /ladybird\/([\d.]+)/,
+
   edge_version: /edg\/([\d\.]+)/,
 
   firefox_version: /firefox\/([\d\.]+)/,
