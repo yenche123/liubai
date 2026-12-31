@@ -102,13 +102,15 @@ async function onTapRefresh() {
   // 1. check out args
   const bT = qpData.bindType
   const order_id = qpData.order_id
-  if(bT !== "one_off_pay" || !order_id) {
+  if(bT !== "one_off_pay" || !order_id || !qpData.enable) {
     return
   }
 
   // 2. fetch order
+  const run = oneOffPayRun
   qpData.reloadRotateDeg += 360
   const res = await fetchOrder(order_id)
+  if(run !== oneOffPayRun || !qpData.enable || qpData.order_id !== order_id) return
   console.log("fetch order result: ")
   console.log(res)
   console.log(" ")

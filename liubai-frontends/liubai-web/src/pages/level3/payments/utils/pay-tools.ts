@@ -131,13 +131,31 @@ export interface WaitForOrderPaidResult {
   orderData?: Res_OrderData
 }
 
+function waitWithAbort(ms: number, signal?: AbortSignal) {
+  if(signal?.aborted) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
 export async function waitForOrderPaid(
   order_id: string,
+  signal?: AbortSignal,
 ): Promise<WaitForOrderPaidResult> {
   let latestOrderData: Res_OrderData | undefined
   for(let i = 0; i < PAYMENT_STATUS_POLL_MAX_TIMES; i++) {
+    if(signal?.aborted) break
     try {
       const res = await fetchOrder(order_id)
+      if(signal?.aborted) break
       const orderData = res.data?.orderData
       if(orderData) latestOrderData = orderData
       if(orderData?.orderStatus === "PAID") {
@@ -148,13 +166,12 @@ export async function waitForOrderPaid(
       }
     }
     catch(err) {
+      if(signal?.aborted) break
       console.warn("failed to check payment order status", err)
     }
 
     if(i < PAYMENT_STATUS_POLL_MAX_TIMES - 1) {
-      await new Promise(resolve => {
-        setTimeout(resolve, PAYMENT_STATUS_POLL_INTERVAL)
-      })
+      await waitWithAbort(PAYMENT_STATUS_POLL_INTERVAL, signal)
     }
   }
 

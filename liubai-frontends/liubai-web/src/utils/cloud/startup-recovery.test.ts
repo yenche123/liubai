@@ -543,6 +543,273 @@ describe("cloud startup recovery", () => {
     await cloud.retryStartup()
     expect(cloud.getSyncNum().value).toBe(1)
   })
+
+  it("persists pre-download reset intent before committing hydrated tables so a late failure still refills history", async () => {
+    const cloud = await bus()
+    const { db: freshDb } = await import("~/utils/db")
+    let resetBeforeHydrateWrite = false
+    const checkBeforeWrite = () => {
+      resetBeforeHydrateWrite = mocks.resetPreDownloadProgress.mock.calls.length === 1
+        && mocks.preference.preDownloadCreateFirstDone === undefined
+        && mocks.preference.loadEditStamp === undefined
+        && mocks.preference.preDownloadCheckpoint?.awaitingUserEnter === true
+    }
+    freshDb.users.hook("creating", checkBeforeWrite)
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
+    mocks.afterGettingUserData.mockRejectedValueOnce(new Error("post-hydrate failure"))
+    try {
+      await cloud.retryStartup()
+    } finally {
+      freshDb.users.hook("creating").unsubscribe(checkBeforeWrite)
+      warning.mockRestore()
+    }
+
+    expect(resetBeforeHydrateWrite).toBe(true)
+    expect((await getLocalFoundation("user-1")).personalReady).toBe(true)
+    expect(useGlobalStateStore().startupRecovery).toBe("failed")
+    expect(mocks.preference.preDownloadCreateFirstDone).toBeUndefined()
+    expect(mocks.preference.preDownloadCheckpoint).toEqual({ spaceId: "space-1", awaitingUserEnter: true })
+    expect(mocks.preDownloadResume).not.toHaveBeenCalled()
+
+    // Simulate a page reload after hydration already committed: startupRecovery starts idle,
+    // but awaitingUserEnter keeps recovery active until user-enter succeeds.
+    useGlobalStateStore().startupRecovery = "idle"
+    const reloaded = await bus()
+    mocks.fetchUserEnter.mockResolvedValueOnce({ code: "B0001" })
+    await reloaded.retryStartup()
+    expect(useGlobalStateStore().startupRecovery).toBe("failed")
+    expect(mocks.preDownloadResume).not.toHaveBeenCalled()
+
+    await reloaded.retryStartup()
+    expect(useGlobalStateStore().startupRecovery).toBe("idle")
+    expect(reloaded.getSyncNum().value).toBe(1)
+    expect(mocks.preDownloadResume).toHaveBeenCalledOnce()
+    expect(mocks.preference.preDownloadCheckpoint).toEqual({ spaceId: "space-1" })
+  })
+
+  it("keeps recovery status and retry controls visible when retrying an incomplete recovery fails again", async () => {
+    const cloud = await bus()
+    mocks.afterGettingUserData.mockResolvedValueOnce(false)
+    await cloud.retryStartup()
+    expect((await getLocalFoundation("user-1")).workspaceReady).toBe(true)
+    expect(useGlobalStateStore().startupRecovery).toBe("failed")
+    expect(mocks.preference.preDownloadCheckpoint).toEqual({ spaceId: "space-1", awaitingUserEnter: true })
+
+    const recoveryStates: string[] = []
+    const state = useGlobalStateStore()
+    const stop = state.$subscribe(() => recoveryStates.push(state.startupRecovery), { flush: "sync" })
+    try {
+      mocks.fetchUserEnter.mockResolvedValueOnce({ code: "B0001" })
+      await cloud.retryStartup()
+      expect(recoveryStates).toEqual(["restoring", "failed"])
+      expect(state.startupRecovery).toBe("failed")
+      expect(mocks.preference.preDownloadCheckpoint).toEqual({ spaceId: "space-1", awaitingUserEnter: true })
+      expect(mocks.preDownloadResume).not.toHaveBeenCalled()
+
+      mocks.network.level = 0
+      await cloud.retryStartup()
+      expect(state.startupRecovery).toBe("failed")
+
+      mocks.network.level = 2
+      await cloud.retryStartup()
+      expect(state.startupRecovery).toBe("idle")
+      expect(cloud.getSyncNum().value).toBe(1)
+      expect(mocks.preDownloadResume).toHaveBeenCalledOnce()
+      expect(mocks.preference.preDownloadCheckpoint).toEqual({ spaceId: "space-1" })
+    } finally {
+      stop()
+    }
+  })
+
+  it("preserves failed team recovery on retry, but clears it when navigating offline to a healthy home", async () => {
+    useStartupClock()
+    await seedFoundation()
+    goTo("collaborative-index", {}, { workspaceId: "team-1" })
+    mocks.fetchUserEnter.mockResolvedValue({ code: "0000", data: teamData })
+    mocks.afterGettingUserData.mockResolvedValueOnce(false)
+    const cloud = await bus(true)
+    await vi.waitFor(() => expect(useGlobalStateStore().startupRecovery).toBe("failed"))
+    expect((await getLocalFoundation("user-1", "team-1")).workspaceReady).toBe(true)
+
+    mocks.fetchUserEnter.mockResolvedValueOnce({ code: "B0001" })
+    await cloud.retryStartup()
+    expect(useGlobalStateStore().startupRecovery).toBe("failed")
+
+    mocks.network.level = 0
+    goTo("index")
+    await vi.waitFor(() => expect(useGlobalStateStore().startupRecovery).toBe("idle"))
+    expect(useWorkspaceStore().spaceId).toBe("space-1")
+  })
+
+  it("preserves the active team workspace during forced recovery refresh on checkWorkspace: false routes", async () => {
+    expect(await hydrateCloudUser("user-1", teamData)).toBe(true)
+    const { refreshSpace } = await import("~/utils/system/tools/init-space")
+    goTo("collaborative-index", {}, { workspaceId: "team-1" })
+    await refreshSpace(useWorkspaceStore(), mocks.rr.route)
+    expect(useWorkspaceStore()).toMatchObject({ spaceId: "team-1", isCollaborative: true, memberId: "team-member" })
+
+    goTo("thread-detail", { checkWorkspace: false })
+    await db.members.delete("member-1")
+    mocks.fetchUserEnter.mockResolvedValue({ code: "0000", data: teamData })
+    const cloud = await bus()
+    await cloud.retryStartup()
+
+    expect((await getLocalFoundation("user-1")).personalReady).toBe(true)
+    expect(useWorkspaceStore()).toMatchObject({
+      spaceId: "team-1",
+      isCollaborative: true,
+      memberId: "team-member",
+    })
+  })
+})
+
+describe("workspace refresh guards", () => {
+  it("keeps personal initialization on checkWorkspace: false routes when no workspace is set yet", async () => {
+    vi.resetModules()
+    await seedFoundation()
+    const { refreshSpace } = await import("~/utils/system/tools/init-space")
+    goTo("thread-detail", { checkWorkspace: false })
+    await refreshSpace(useWorkspaceStore(), mocks.rr.route)
+    expect(useWorkspaceStore()).toMatchObject({
+      spaceId: "space-1",
+      isCollaborative: false,
+      memberId: "member-1",
+    })
+  })
+
+  it("discards a stale personal refresh after switching to a team workspace", async () => {
+    vi.resetModules()
+    expect(await hydrateCloudUser("user-1", teamData)).toBe(true)
+    const { db: freshDb } = await import("~/utils/db")
+    const { refreshSpace } = await import("~/utils/system/tools/init-space")
+    const store = useWorkspaceStore()
+
+    let releaseStaleRead!: () => void
+    const realUsersGet = freshDb.users.get.bind(freshDb.users)
+    const usersGetSpy = vi.spyOn(freshDb.users, "get").mockImplementationOnce(((...args: Parameters<typeof realUsersGet>) => {
+      return new Promise<void>(resolve => { releaseStaleRead = resolve })
+        .then(() => realUsersGet(...args))
+    }) as typeof realUsersGet)
+
+    goTo("index")
+    const stalePersonal = refreshSpace(store, mocks.rr.route)
+    await vi.waitFor(() => expect(releaseStaleRead).toBeDefined())
+
+    goTo("collaborative-index", {}, { workspaceId: "team-1" })
+    await refreshSpace(store, mocks.rr.route)
+    expect(store).toMatchObject({ spaceId: "team-1", isCollaborative: true, memberId: "team-member" })
+
+    releaseStaleRead()
+    await stalePersonal
+    usersGetSpy.mockRestore()
+
+    expect(store).toMatchObject({ spaceId: "team-1", isCollaborative: true, memberId: "team-member" })
+  })
+
+  it("discards a stale missing-workspace refresh after switching back to personal space", async () => {
+    vi.resetModules()
+    await seedFoundation()
+    const { db: freshDb } = await import("~/utils/db")
+    const { refreshSpace } = await import("~/utils/system/tools/init-space")
+    const store = useWorkspaceStore()
+
+    let releaseMissingRead!: () => void
+    const realWorkspacesGet = freshDb.workspaces.get.bind(freshDb.workspaces)
+    const workspacesGetSpy = vi.spyOn(freshDb.workspaces, "get").mockImplementationOnce(((...args: Parameters<typeof realWorkspacesGet>) => {
+      return new Promise<void>(resolve => { releaseMissingRead = resolve })
+        .then(() => realWorkspacesGet(...args))
+    }) as typeof realWorkspacesGet)
+
+    goTo("collaborative-index", {}, { workspaceId: "team-missing" })
+    const staleMissing = refreshSpace(store, mocks.rr.route)
+    await vi.waitFor(() => expect(releaseMissingRead).toBeDefined())
+
+    goTo("index")
+    await refreshSpace(store, mocks.rr.route)
+    expect(store).toMatchObject({ spaceId: "space-1", isCollaborative: false, memberId: "member-1" })
+
+    releaseMissingRead()
+    await staleMissing
+    workspacesGetSpy.mockRestore()
+
+    expect(store).toMatchObject({ spaceId: "space-1", isCollaborative: false, memberId: "member-1" })
+  })
+
+  it("invalidates a stale personal refresh via generation when navigating to a checkWorkspace: false route", async () => {
+    vi.resetModules()
+    expect(await hydrateCloudUser("user-1", teamData)).toBe(true)
+    const { db: freshDb } = await import("~/utils/db")
+    const { initSpace, refreshSpace } = await import("~/utils/system/tools/init-space")
+    const store = useWorkspaceStore()
+
+    goTo("collaborative-index", {}, { workspaceId: "team-1" })
+    await refreshSpace(store, mocks.rr.route)
+    expect(store).toMatchObject({ spaceId: "team-1", isCollaborative: true, memberId: "team-member" })
+
+    scope = effectScope()
+    scope.run(() => initSpace(store))
+
+    let releaseStaleRead!: () => void
+    const realUsersGet = freshDb.users.get.bind(freshDb.users)
+    const usersGetSpy = vi.spyOn(freshDb.users, "get").mockImplementationOnce(((...args: Parameters<typeof realUsersGet>) => {
+      return new Promise<void>(resolve => { releaseStaleRead = resolve })
+        .then(() => realUsersGet(...args))
+    }) as typeof realUsersGet)
+
+    // Pass an immutable route snapshot so only generation invalidation can reject the stale write.
+    const personalSnapshot = { name: "index", meta: {}, params: {}, query: {} } as unknown as RouteAndLiuRouter["route"]
+    const stalePersonal = refreshSpace(store, personalSnapshot)
+    await vi.waitFor(() => expect(releaseStaleRead).toBeDefined())
+
+    goTo("thread-detail", { checkWorkspace: false })
+    await nextTick()
+
+    releaseStaleRead()
+    await stalePersonal
+    usersGetSpy.mockRestore()
+
+    expect(store).toMatchObject({ spaceId: "team-1", isCollaborative: true, memberId: "team-member" })
+  })
+
+  it("does not cancel an in-flight preserved personal refresh when moving between checkWorkspace: false routes", async () => {
+    vi.resetModules()
+    await seedFoundation()
+    const { db: freshDb } = await import("~/utils/db")
+    const { initSpace, refreshSpace } = await import("~/utils/system/tools/init-space")
+    const store = useWorkspaceStore()
+
+    goTo("index")
+    await refreshSpace(store, mocks.rr.route)
+    expect(store).toMatchObject({ spaceId: "space-1", isCollaborative: false })
+
+    scope = effectScope()
+    scope.run(() => initSpace(store))
+
+    goTo("thread-detail", { checkWorkspace: false })
+    await nextTick()
+    await freshDb.workspaces.update("space-1", { name: "Restored personal name" })
+
+    let releasePreservedRead!: () => void
+    const realUsersGet = freshDb.users.get.bind(freshDb.users)
+    const usersGetSpy = vi.spyOn(freshDb.users, "get").mockImplementationOnce(((...args: Parameters<typeof realUsersGet>) => {
+      return new Promise<void>(resolve => { releasePreservedRead = resolve })
+        .then(() => realUsersGet(...args))
+    }) as typeof realUsersGet)
+
+    const preservedRefresh = refreshSpace(store, mocks.rr.route)
+    await vi.waitFor(() => expect(releasePreservedRead).toBeDefined())
+
+    goTo("thread-edit", { checkWorkspace: false })
+    await nextTick()
+
+    releasePreservedRead()
+    await preservedRefresh
+    usersGetSpy.mockRestore()
+
+    expect(store.spaceId).toBe("space-1")
+    expect(store.isCollaborative).toBe(false)
+    expect(store.currentSpace?.name).toBe("Restored personal name")
+  })
 })
 
 describe("workspace entry wait", () => {

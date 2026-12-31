@@ -59,6 +59,7 @@ class CloudEventBus {
   // 是否正在 main 流程中
   private static isMaining = false
   private static pendingStartup: Exclude<SyncTrigger, "background"> | undefined
+  private static failedRecoverySpace: string | undefined
 
   // 上一次完成 main() 流程的时间戳
   private static lastFinishMainStamp = 0
@@ -163,13 +164,14 @@ class CloudEventBus {
     const state = useGlobalStateStore()
     const workspace = useWorkspaceStore()
     let workspaceReady: boolean | undefined
+    let recovering: boolean | undefined
     let requestedSpace: string | undefined
     let session: LocalPreference | undefined
 
     try {
       await withTimeout(() => this.rr.router.isReady())
       if(!this.isInApp() || !localCache.hasLoginWithBackend()) {
-        state.startupRecovery = "idle"
+        this.setStartupRecovery(state, "idle")
         // Login requests also depend on the calibrated clock.
         if(!this.isTimeCalibrated && useNetworkStore().level > 0) await this.timeCalibrate()
         return
@@ -182,10 +184,12 @@ class CloudEventBus {
       if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return
 
       workspaceReady = foundation.workspaceReady
-      const recovering = !workspaceReady
+      const awaitingUserEnter = this.isAwaitingPreDownloadResume()
       const retryingRecovery = state.startupRecovery !== "idle"
+        && (trigger === "retry" || this.failedRecoverySpace === (requestedSpace ?? ""))
+      recovering = !workspaceReady || awaitingUserEnter || retryingRecovery
       const needsStartupSync = this.needsStartupSync()
-      state.startupRecovery = recovering ? "restoring" : "idle"
+      this.setStartupRecovery(state, recovering ? "restoring" : "idle")
 
       if(workspaceReady) {
         const needsRefresh = requestedSpace ? workspace.spaceId !== requestedSpace
@@ -202,17 +206,22 @@ class CloudEventBus {
       const calibrated = online && (this.isTimeCalibrated || await this.timeCalibrate())
       if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return
       if(!calibrated) {
-        if(recovering) state.startupRecovery = "failed"
+        if(recovering) this.setStartupRecovery(state, "failed", requestedSpace)
         return
       }
 
       // A missing cache cannot initialize the workspace until user-enter restores it.
-      if(workspaceReady && !await waitEnterIntoApp(this.rr)) return
+      if(workspaceReady && !await waitEnterIntoApp(this.rr)) {
+        if(recovering && this.isSameSession(session) && this.isCurrentWorkspace(requestedSpace)) {
+          this.setStartupRecovery(state, "failed", requestedSpace)
+        }
+        return
+      }
       if(!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace)) return
-      const entered = await this.userEnter(session, userId, requestedSpace, foundation, retryingRecovery)
+      const entered = await this.userEnter(session, userId, requestedSpace, foundation, recovering)
       if(!this.isSameSession(session)) return
       if(entered === "redirected") {
-        state.startupRecovery = "idle"
+        this.setStartupRecovery(state, "idle")
         this.lastUserEnterStamp = 0
         this.lastFinishMainStamp = 0
         return
@@ -220,24 +229,24 @@ class CloudEventBus {
       if(!this.isCurrentWorkspace(requestedSpace)) return
       if(!entered) {
         if(recovering && state.startupRecovery === "restoring") {
-          state.startupRecovery = "failed"
+          this.setStartupRecovery(state, "failed", requestedSpace)
         }
         return
       }
-      state.startupRecovery = "idle"
+      this.setStartupRecovery(state, "idle")
       resumePreDownloadAfterUserEnter()
       this.syncNum.value += 1
       this.lastFinishMainStamp = time.getTime()
     } catch(err) {
       console.warn("Cloud startup failed", err)
-      if(!workspaceReady && this.isInApp() && localCache.hasLoginWithBackend()
+      if((recovering ?? !workspaceReady) && this.isInApp() && localCache.hasLoginWithBackend()
         && (!session || (this.isSameSession(session) && this.isCurrentWorkspace(requestedSpace)))) {
-        state.startupRecovery = "failed"
+        this.setStartupRecovery(state, "failed", requestedSpace)
       }
     } finally {
       if(session && state.startupRecovery === "restoring"
         && (!this.isSameSession(session) || !this.isCurrentWorkspace(requestedSpace))) {
-        state.startupRecovery = "idle"
+        this.setStartupRecovery(state, "idle")
       }
       this.isMaining = false
       const pending = this.pendingStartup
@@ -246,8 +255,23 @@ class CloudEventBus {
     }
   }
 
+  private static isAwaitingPreDownloadResume() {
+    return Boolean(localCache.getPreference().preDownloadCheckpoint?.awaitingUserEnter)
+  }
+
+  private static setStartupRecovery(
+    state: ReturnType<typeof useGlobalStateStore>,
+    status: "idle" | "restoring" | "failed",
+    requestedSpace?: string,
+  ) {
+    state.startupRecovery = status
+    this.failedRecoverySpace = status === "failed" ? (requestedSpace ?? "") : undefined
+  }
+
   private static needsStartupSync() {
-    return this.syncNum.value === 0 || useGlobalStateStore().startupRecovery !== "idle"
+    return this.syncNum.value === 0
+      || useGlobalStateStore().startupRecovery !== "idle"
+      || this.isAwaitingPreDownloadResume()
   }
 
   private static isInApp() {
@@ -300,9 +324,9 @@ class CloudEventBus {
     userId: string,
     requestedSpace: string | undefined,
     foundation: Awaited<ReturnType<typeof getLocalFoundation>>,
-    retryingRecovery: boolean,
+    recovering: boolean,
   ) {
-    if(foundation.workspaceReady && !retryingRecovery && time.isWithinMillis(this.lastUserEnterStamp, MIN_25)) {
+    if(!recovering && time.isWithinMillis(this.lastUserEnterStamp, MIN_25)) {
       return true
     }
 
@@ -321,6 +345,11 @@ class CloudEventBus {
       if(!foundation.workspaceReady) {
         const personal = d.spaceMemberList.find(v => v.spaceType === "ME" && v.space_owner === userId)
         if(!foundation.personalReady && !personal) return false
+        if(!foundation.personalReady && personal) {
+          // Persist reset intent before committing hydrated tables so a timeout
+          // or reload cannot skip full history backfill on the next startup.
+          resetPreDownloadProgress(personal.spaceId)
+        }
         const restored = await withTimeout(signal => hydrateCloudUser(userId, d, {
           onlyMissing: true, signal,
         }))
@@ -328,7 +357,6 @@ class CloudEventBus {
         if(!foundation.personalReady && personal) {
           const { personalReady } = await withTimeout(() => getLocalFoundation(userId))
           if(!personalReady || !this.isSameSession(session)) return false
-          resetPreDownloadProgress(personal.spaceId)
         }
         if(!this.isCurrentWorkspace(requestedSpace)) return false
         await withTimeout(signal => refreshSpace(useWorkspaceStore(), this.rr.route, signal))
@@ -339,7 +367,7 @@ class CloudEventBus {
         isRefresh: true,
         onWorkspaceUnavailable: () => {
           if(this.isSameSession(session) && this.isCurrentWorkspace(requestedSpace)) {
-            useGlobalStateStore().startupRecovery = "idle"
+            this.setStartupRecovery(useGlobalStateStore(), "idle")
           }
         },
       })
@@ -353,7 +381,7 @@ class CloudEventBus {
     if(code === "E4003") {
       this.syncNum.value = 0
       this.lastUserEnterStamp = 0
-      useGlobalStateStore().startupRecovery = "idle"
+      this.setStartupRecovery(useGlobalStateStore(), "idle")
       logout(this.rr)
       liuConsole.sendMessage("User's token has expired")
     }
@@ -432,7 +460,7 @@ class CloudEventBus {
 
   /** call it after just logging in */
   static justLogged() {
-    useGlobalStateStore().startupRecovery = "idle"
+    this.setStartupRecovery(useGlobalStateStore(), "idle")
     const now = time.getTime()
     this.lastUserEnterStamp = now
     this.lastFinishMainStamp = now
@@ -440,7 +468,7 @@ class CloudEventBus {
   }
 
   static toLogout() {
-    useGlobalStateStore().startupRecovery = "idle"
+    this.setStartupRecovery(useGlobalStateStore(), "idle")
     this.lastUserEnterStamp = 0
     this.lastFinishMainStamp = 0
     this.syncNum.value = 0
