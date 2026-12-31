@@ -495,4 +495,40 @@ describe("OAuth and Alipay launch order-switch guards", () => {
     expect(mocks.fetchOrder).not.toHaveBeenCalled()
     expect(pcData.od?.order_id).toBe("order-B")
   })
+
+  it("reloads the same order when returning after leaving mid-load under keep-alive", async () => {
+    let resolveFirstFetch!: (res: { code: string; data: { orderData: Res_OrderData } }) => void
+    mocks.fetchOrder.mockImplementationOnce(() => new Promise(resolve => { resolveFirstFetch = resolve }))
+
+    const { pcData } = mountPaymentContent()
+    await flushMicrotasks()
+    expect(pcData.state).toBe(pageStates.LOADING)
+    expect(resolveFirstFetch).toBeDefined()
+
+    // Leave payment page before initial fetch completes.
+    Object.assign(mocks.rr.route, { name: "index", params: {}, query: {} })
+    await nextTick()
+
+    // Late response is discarded while off-page.
+    resolveFirstFetch({
+      code: "0000",
+      data: { orderData: makeOrder("order-A") },
+    })
+    await flushMicrotasks()
+    expect(pcData.state).toBe(pageStates.LOADING)
+    expect(pcData.od).toBeUndefined()
+
+    // Return to the same order: should reload instead of staying stuck in LOADING.
+    mocks.fetchOrder.mockResolvedValueOnce({
+      code: "0000",
+      data: { orderData: makeOrder("order-A") },
+    })
+    Object.assign(mocks.rr.route, { name: "payment", params: { order_id: "order-A" }, query: {} })
+    await nextTick()
+    await flushMicrotasks()
+
+    expect(pcData.state).toBe(pageStates.OK)
+    expect(pcData.od?.order_id).toBe("order-A")
+    expect(mocks.fetchOrder).toHaveBeenCalledTimes(2)
+  })
 })

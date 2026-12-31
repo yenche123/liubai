@@ -274,6 +274,9 @@ export function usePaymentContent() {
     () => {
       stopAlipayStatusPolling()
       invalidateWxpayWait()
+      if(!alipayPaying.value && pcData.state === pageStates.LOADING) {
+        pcData.order_id = undefined
+      }
     },
     wxpayGuard,
   )
