@@ -155,6 +155,10 @@ function webPush() {
   }
 
   const cha = getCharacteristic()
+  // Ladybird's own version cannot be compared with Safari's macOS thresholds.
+  if (cha.isLadybird) {
+    return "serviceWorker" in navigator && "PushManager" in window
+  }
   const browserVersion = cha.browserVersion
   if (!browserVersion) return false
 
@@ -186,6 +190,7 @@ function webPush() {
 
 function declarativeWebPush() {
   const cha = getCharacteristic()
+  if (cha.isLadybird) return false
   const browserVersion = cha.browserVersion
   if (!browserVersion) return false
 

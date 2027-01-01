@@ -12,6 +12,8 @@ export interface KanbanStateChange {
 
 export const useGlobalStateStore = defineStore("globalState", () => {
 
+  const startupRecovery = ref<"idle" | "restoring" | "failed">("idle")
+
   // varible to decide whether we have a new version
   const hasNewVersion = ref(false)
 
@@ -72,6 +74,7 @@ export const useGlobalStateStore = defineStore("globalState", () => {
   }
 
   return { 
+    startupRecovery,
     windowLoaded,
     wxJSBridgeReady,
     customEditorInputing, 

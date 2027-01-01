@@ -21,6 +21,7 @@ let isFirefox = false;
 let isSafari = false;
 let isChrome = false;
 let isEdge = false;    // if true, isChrome is true as well
+let isLadybird = false;
 let browserVersion: string | undefined;
 let appVersion: string | undefined;
 let isHarmonyOS = false;
@@ -121,7 +122,13 @@ export const getChaForWeb = (): GetChaRes => {
 
   // 判别浏览器
   const edg_version_m = ua.match(regExp.edge_version)
-  if(edg_version_m) {
+  // Ladybird's UA also contains Chrome and Safari compatibility tokens.
+  if(ua.includes("ladybird/")) {
+    isLadybird = true
+    const ladybird_version_m = ua.match(regExp.ladybird_version)
+    browserVersion = ladybird_version_m ? ladybird_version_m[1] : undefined
+  }
+  else if(edg_version_m) {
     // edge browser
     isEdge = true
     isChrome = true
@@ -199,6 +206,7 @@ export const getDeviceStrForWeb = (
   if(cha.isSafari) str += "Safari "
   if(cha.isChrome) str += "Chrome "
   if(cha.isEdge) str += "Edge "
+  if(cha.isLadybird) str += "Ladybird "
   if(cha.isHarmonyOS) str += "HarmonyOS "
   if(cha.isHuaweiBrowser) str += "HuaweiBrowser "
   
@@ -248,6 +256,7 @@ function _returnData(): GetChaRes {
     isSafari,
     isChrome,
     isEdge,
+    isLadybird,
     browserVersion,
     appVersion,
     isHarmonyOS,

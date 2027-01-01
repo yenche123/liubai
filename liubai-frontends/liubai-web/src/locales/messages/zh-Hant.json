@@ -248,6 +248,10 @@
     "tip_2": "使用微信登入"
   },
   "tip": {
+    "recovering_data": "正在恢復你的資料…",
+    "recovery_failed": "暫時無法恢復資料，請檢查網路後重試。",
+    "recovery_logout": "登出",
+    "retry": "重試",
     "tip": "提示",
     "file_exceed_title": "文件最大存取大小為 {num} MB",
     "file_exceed_content": "如果有更大存取的需要，我们推薦使用專門的雲端服務",

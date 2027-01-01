@@ -4,6 +4,7 @@ import time from "~/utils/basic/time"
 import valTool from "~/utils/basic/val-tool"
 import { CloudMerger } from "./CloudMerger"
 import localCache from "~/utils/system/local-cache"
+import type { LocalPreference } from "~/utils/system/tools/types"
 import { useDocumentVisibility } from "~/hooks/useVueUse"
 
 export type PreDownloadLoadType = "CREATE_FIRST" | "EDIT_FIRST"
@@ -11,6 +12,7 @@ export type PreDownloadLoadType = "CREATE_FIRST" | "EDIT_FIRST"
 export interface PreDownloadCheckpoint {
   spaceId: string
   lastItemStamp?: number
+  awaitingUserEnter?: true
 }
 
 // CREATE_FIRST 跑满 500 轮 (8000 条) 就 markCreateFirstDone，以后不再回填。
@@ -24,6 +26,19 @@ const REQ_INTERVAL = 2000   // 服务端限流下限 (ms)
 const IDLE_TIMEOUT = 3000   // requestIdleCallback 超时上限 (ms)
 
 let isRunning = false
+let generation = 0
+let pendingResume: LocalPreference | undefined
+
+export function resetPreDownloadProgress(spaceId: string) {
+  generation++
+  pendingResume = undefined
+  const preference = localCache.getPreference()
+  delete preference.loadEditStamp
+  delete preference.preDownloadCreateFirstDone
+  // An old loginStamp must not prevent a full history refill after cache loss.
+  preference.preDownloadCheckpoint = { spaceId, awaitingUserEnter: true }
+  localCache.setAllPreference(preference)
+}
 
 function saveCheckpoint(cp: PreDownloadCheckpoint) {
   localCache.setPreference("preDownloadCheckpoint", cp)
@@ -51,6 +66,12 @@ function isCreateFirstDone(spaceId: string): boolean {
   return pf.preDownloadCreateFirstDone?.includes(spaceId) ?? false
 }
 
+function isSameLogin(session: LocalPreference) {
+  const current = localCache.getPreference()
+  return current.local_id === session.local_id && current.loginStamp === session.loginStamp
+    && Boolean(current.token && current.serial)
+}
+
 // 等下一轮可以发请求：2s 硬下限 + idle (有就等，没有就算)
 async function waitForNext() {
   await valTool.waitMilli(REQ_INTERVAL)
@@ -60,7 +81,7 @@ async function waitForNext() {
   })
 }
 
-async function preLoadEditFirst(spaceId: string) {
+async function preLoadEditFirst(spaceId: string, isCurrent: () => boolean) {
   const editUpperBound = localCache.getPreference().loadEditStamp
   const arg: SyncGet_ContentList = {
     taskType: "content_list",
@@ -73,10 +94,12 @@ async function preLoadEditFirst(spaceId: string) {
   while (stepCount < MAX_STEPS.EDIT_FIRST) {
     stepCount++
     await waitForNext()
+    if(!isCurrent()) return
 
     if (lastItemStamp) arg.lastItemStamp = lastItemStamp
 
     const parcels = await CloudMerger.request(arg)
+    if(!isCurrent()) return
     if (!parcels) return
 
     if (stepCount === 1) {
@@ -95,7 +118,7 @@ async function preLoadEditFirst(spaceId: string) {
   }
 }
 
-async function preLoadCreateFirst(cp: PreDownloadCheckpoint) {
+async function preLoadCreateFirst(cp: PreDownloadCheckpoint, isCurrent: () => boolean) {
   const arg: SyncGet_ContentList = {
     taskType: "content_list",
     spaceId: cp.spaceId,
@@ -106,10 +129,12 @@ async function preLoadCreateFirst(cp: PreDownloadCheckpoint) {
   while (stepCount < MAX_STEPS.CREATE_FIRST) {
     stepCount++
     await waitForNext()
+    if(!isCurrent()) return
 
     if (cp.lastItemStamp) arg.lastItemStamp = cp.lastItemStamp
 
     const parcels = await CloudMerger.request(arg)
+    if(!isCurrent()) return
     if (!parcels) return
 
     if (parcels.length < BATCH_SIZE) {
@@ -136,21 +161,19 @@ async function preLoadCreateFirst(cp: PreDownloadCheckpoint) {
   markCreateFirstDone(cp.spaceId)
 }
 
-async function runCreateFirst(cp: PreDownloadCheckpoint) {
+async function runPreDownload(load: (isCurrent: () => boolean) => Promise<void>) {
   isRunning = true
+  const runGeneration = generation
+  const session = localCache.getPreference()
   try {
-    await preLoadCreateFirst(cp)
+    await load(() => runGeneration === generation && isSameLogin(session))
   } finally {
     isRunning = false
-  }
-}
-
-async function runEditFirst(spaceId: string) {
-  isRunning = true
-  try {
-    await preLoadEditFirst(spaceId)
-  } finally {
-    isRunning = false
+    const pending = pendingResume
+    pendingResume = undefined
+    if(pending && isSameLogin(pending)) {
+      preDownloadResume()
+    }
   }
 }
 
@@ -158,33 +181,32 @@ export function preDownloadStart(
   spaceId: string,
   loadType: PreDownloadLoadType,
 ) {
-  if (isRunning) return
+  if (isRunning || !localCache.hasLoginWithBackend()) return false
+  const existing = loadCheckpoint()
+  if (existing?.awaitingUserEnter) return false
 
   if (loadType === "EDIT_FIRST") {
-    runEditFirst(spaceId)
-    return
+    void runPreDownload(isCurrent => preLoadEditFirst(spaceId, isCurrent))
+    return true
   }
 
-  if (isCreateFirstDone(spaceId)) return
+  if (isCreateFirstDone(spaceId)) return true
 
-  const existing = loadCheckpoint()
-  if (existing) {
-    if (existing.spaceId === spaceId) {
-      runCreateFirst(existing)
-      return
-    }
-    clearCheckpoint()
-  }
-
-  const cp: PreDownloadCheckpoint = { spaceId }
-  saveCheckpoint(cp)
-  runCreateFirst(cp)
+  const cp = existing?.spaceId === spaceId ? existing : { spaceId }
+  if (cp !== existing) saveCheckpoint(cp)
+  void runPreDownload(isCurrent => preLoadCreateFirst(cp, isCurrent))
+  return true
 }
 
 export function preDownloadResume() {
-  if (isRunning) return
-  const cp = loadCheckpoint()
-  if (!cp) return
+  if (!localCache.hasLoginWithBackend()) return
+  const session = localCache.getPreference()
+  const cp = session.preDownloadCheckpoint
+  if (!cp || cp.awaitingUserEnter) return
+  if (isRunning) {
+    pendingResume = session
+    return
+  }
   // 老版本会给 EDIT_FIRST 也存 checkpoint，带 loadType 字段；
   // 新版本只有 CREATE_FIRST 持久化，碰到老格式直接清掉，避免拿 EDIT_FIRST 的
   // lastItemStamp 误当 CREATE_FIRST 的起点 → 触发疯狂轮询。
@@ -193,7 +215,16 @@ export function preDownloadResume() {
     clearCheckpoint()
     return
   }
-  runCreateFirst(cp)
+  void runPreDownload(isCurrent => preLoadCreateFirst(cp, isCurrent))
+}
+
+export function resumePreDownloadAfterUserEnter() {
+  if (!localCache.hasLoginWithBackend()) return
+  const cp = loadCheckpoint()
+  if (!cp?.awaitingUserEnter) return
+  delete cp.awaitingUserEnter
+  saveCheckpoint(cp)
+  preDownloadResume()
 }
 
 export function setupPreDownload() {

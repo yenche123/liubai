@@ -509,17 +509,12 @@ function preDownloadContents(
   const rLength = results.length
   if(rLength < 10) return
 
-  preDownloadedSpaceIds.add(spaceId)
-
   // 2. decide which one to download first
   const localPf = localCache.getPreference()
   const loginStamp = localPf.loginStamp ?? 1
   const justLogged = time.isWithinMillis(loginStamp, SEC_15)
 
-  if(justLogged) {
-    preDownloadStart(spaceId, "CREATE_FIRST")
-    return
+  if(preDownloadStart(spaceId, justLogged ? "CREATE_FIRST" : "EDIT_FIRST")) {
+    preDownloadedSpaceIds.add(spaceId)
   }
-
-  preDownloadStart(spaceId, "EDIT_FIRST")
 }
