@@ -23,6 +23,10 @@ export const alipay_cfg = {
 `alipay_cfg` 仅在启用支付宝支付时需要，否则其对应的字段，维持空字符串即可。
 
 
+## Hailuo chat model
+
+Set `LIU_MINIMAX_CHAT_MODEL=MiniMax-M4` to use M4 for Hailuo text, image and tool requests. Configure `LIU_MINIMAX_API_KEY` and the OpenAI-compatible `LIU_MINIMAX_BASE_URL` for your region. Leave the model setting unset for the existing M3 text and Text-01 image defaults.
+
 ## 后端部署手续
 
 1. 检查 npm 依赖、版本号

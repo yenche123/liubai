@@ -1902,8 +1902,8 @@ class BotMiniMax extends BaseBot {
     const model = bot.model
 
     // 3. handle other things
-    // turn parameters into `string` in tools
-    if (tools) {
+    // Legacy MiniMax models expect stringified tool schemas. M4 accepts JSON Schema objects.
+    if (tools && model !== "MiniMax-M4") {
       tools.forEach(v => {
         v.function.parameters = valTool.objToStr(v.function.parameters) as any
       })

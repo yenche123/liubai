@@ -17,6 +17,8 @@ import {
 import { i18nFill } from "@/common-i18n"
 
 /***************************** Bots ***************************/
+const useMiniMaxM4 = process.env.LIU_MINIMAX_CHAT_MODEL === "MiniMax-M4"
+
 export const aiBots: AiBot[] = [
 
   /** V4-pro */
@@ -77,10 +79,14 @@ export const aiBots: AiBot[] = [
     name: "海螺",
     character: "hailuo",
     provider: "minimax",
-    model: "MiniMax-M3",
-    abilities: ["chat", "tool_use", "reasoning"],
-    alias: ["海螺AI", "minimax", "M3", "minimax-m3", "minimax-m3"],
-    maxWindowTokenK: 200,
+    model: useMiniMaxM4 ? "MiniMax-M4" : "MiniMax-M3",
+    abilities: useMiniMaxM4
+      ? ["chat", "tool_use", "reasoning", "image_to_text"]
+      : ["chat", "tool_use", "reasoning"],
+    alias: useMiniMaxM4
+      ? ["海螺AI", "minimax", "M4", "minimax-m4"]
+      : ["海螺AI", "minimax", "M3", "minimax-m3"],
+    maxWindowTokenK: useMiniMaxM4 ? 1000 : 200,
     priority: 10,
     metaData: {
       onlyOneSystemRoleMsg: true,

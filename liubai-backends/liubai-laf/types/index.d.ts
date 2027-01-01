@@ -161,6 +161,7 @@ declare global {
       LIU_BAICHUAN_API_KEY?: string          // 百川 AI 的 api key
       LIU_DEEPSEEK_BASE_URL?: string         // DeepSeek AI 的 base url
       LIU_DEEPSEEK_API_KEY?: string          // DeepSeek AI 的 api key
+      LIU_MINIMAX_CHAT_MODEL?: "MiniMax-M3" | "MiniMax-M4"
       LIU_MINIMAX_BASE_URL?: string          // MiniMax AI 的 base url
       LIU_MINIMAX_API_KEY?: string           // MiniMax AI 的 api key
       LIU_MINIMAX_GROUPID?: string           // MiniMax AI 账户管理的 groupID
